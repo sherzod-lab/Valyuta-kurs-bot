@@ -1,142 +1,359 @@
-import asyncio, os, re, time
+import asyncio
+import html
+import logging
+import os
+import re
+import time
+
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    BotCommand, CallbackQuery, ErrorEvent,
+    InlineKeyboardButton, InlineKeyboardMarkup, Message,
+)
 
+# ---------- Sozlamalar ----------
 TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
     raise SystemExit("BOT_TOKEN topilmadi")
 
-bot = Bot(TOKEN)
-dp = Dispatcher()
+logging.basicConfig(level=logging.INFO)
 
 CBU_URL = "https://cbu.uz/uz/arkhiv-kursov-valyut/json/"
+CACHE_SECONDS = 600   # kursni 10 daqiqa xotirada saqlash
+PAGE_SIZE = 10        # "Barcha valyutalar" sahifasida nechtadan
+NBSP = "\u00a0"
 POPULAR = ["USD", "EUR", "RUB", "GBP", "CNY", "KZT", "TRY", "JPY", "CHF", "KRW", "AED"]
-_cache = {"time": 0, "rates": {}, "date": ""}
 
-MENU = InlineKeyboardMarkup(inline_keyboard=[
-    [InlineKeyboardButton(text="💱 Asosiy kurslar", callback_data="popular")],
-    [InlineKeyboardButton(text="📋 Barcha valyutalar", callback_data="all")],
-    [InlineKeyboardButton(text="🔄 Konvertor", callback_data="convert")],
+ALIASES = {
+    "som": "UZS", "sum": "UZS",
+    "dollar": "USD", "$": "USD",
+    "yevro": "EUR", "evro": "EUR", "euro": "EUR", "€": "EUR",
+    "rubl": "RUB", "rubel": "RUB",
+    "funt": "GBP", "yuan": "CNY", "tenge": "KZT", "lira": "TRY",
+    "iyena": "JPY", "yena": "JPY", "yen": "JPY", "frank": "CHF",
+}
+STOP = {"ga", "to", "dan", "in", "necha", "qancha", "va", "bu"}
+NUM_RE = re.compile(r"^\s*(\d[\d\s]*(?:[.,]\d+)?)\s*(.*)$", re.S)
+
+bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher()
+
+_cache = {"time": 0.0, "rates": {}, "date": ""}
+_lock = asyncio.Lock()
+
+# ---------- Matnlar va tugmalar ----------
+def btn(text, data):
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+MENU_KB = InlineKeyboardMarkup(inline_keyboard=[
+    [btn("💱 Asosiy kurslar", "popular"), btn("📋 Barcha valyutalar", "all:0")],
+    [btn("🔄 Konvertor", "convert"), btn("ℹ️ Yordam", "help")],
+])
+HOME_KB = InlineKeyboardMarkup(inline_keyboard=[[btn("🏠 Menyu", "menu")]])
+RESULT_KB = InlineKeyboardMarkup(inline_keyboard=[
+    [btn("🔄 Yana konvertatsiya", "convert")],
+    [btn("🏠 Menyu", "menu")],
 ])
 
-HELP_CONVERT = (
-    "🔄 Konvertor\n\n"
-    "Summa va valyuta kodlarini yozing:\n"
-    "• 10 USD UZS: 10 dollar necha so'm\n"
-    "• 10 USD RUB: 10 dollar necha rubl\n"
-    "• 45000 UZS EUR: 45 000 so'm necha yevro\n"
-    "• 45000 UZS: asosiy valyutalarning hammasida\n\n"
-    "UZS = so'm. Kodlar: USD, EUR, RUB, GBP, CNY, KZT..."
+CONVERT_TEXT = (
+    "🔄 <b>Konvertor</b>\n\n"
+    "Summa va valyutani yozib yuboring:\n\n"
+    "• <code>45000 UZS USD</code> — 45 000 so'm necha dollar\n"
+    "• <code>10 USD UZS</code> — 10 dollar necha so'm\n"
+    "• <code>10 USD RUB</code> — 10 dollar necha rubl\n"
+    "• <code>100 EUR</code> — 100 yevro boshqa valyutalarda\n"
+    "• <code>45000</code> — 45 000 so'm asosiy valyutalarda\n\n"
+    "Valyutani kod (USD, EUR, RUB) yoki nom (dollar, yevro, rubl, so'm) "
+    "bilan yozishingiz mumkin."
 )
+HELP_TEXT = (
+    "ℹ️ <b>Yordam</b>\n\n"
+    "💱 <b>Asosiy kurslar</b> — eng ko'p kerak bo'ladigan valyutalar.\n"
+    "📋 <b>Barcha valyutalar</b> — to'liq ro'yxat (sahifalar bilan).\n"
+    "🔄 <b>Konvertor</b> — summani istalgan valyutaga o'girish.\n\n"
+    "⚠️ Kurslar O'zbekiston Markaziy bankining <b>rasmiy kursi</b> bo'lib, "
+    "odatda kuniga bir marta yangilanadi. Banklar va almashtirish "
+    "shoxobchalarida sotib olish/sotish kursi bundan farq qilishi mumkin."
+)
+FAIL_TEXT = "😔 Hozir Markaziy bank saytiga ulanib bo'lmadi. Birozdan so'ng qayta urinib ko'ring."
 
-PATTERN = re.compile(r"^([\d\s]+(?:[.,]\d+)?)\s*([A-Za-z]{3})(?:\s+([A-Za-z]{3}))?$")
-
-
+# ---------- Yordamchi funksiyalar ----------
 def flag(code):
     # valyuta kodining dastlabki 2 harfi = davlat kodi (USD→US, RUB→RU, EUR→EU)
-    if code.startswith("X"):
+    if not code.isalpha() or code[0] == "X" or code == "ANG":
         return "🌐"
-    return "".join(chr(0x1F1E6 + ord(c) - 65) for c in code[:2])
+    return "".join(chr(0x1F1E6 + ord(c) - 65) for c in code[:2].upper())
 
 
 def fmt(x):
-    return f"{x:,.2f}".replace(",", " ")
+    if abs(x) >= 1:
+        return f"{x:,.2f}".replace(",", NBSP)
+    s = f"{x:.6f}".rstrip("0").rstrip(".")
+    return s if s else "0"
 
 
-async def get_rates():
-    if _cache["rates"] and time.time() - _cache["time"] < 600:
+def fmt_in(x):
+    return f"{int(x):,}".replace(",", NBSP) if x == int(x) else fmt(x)
+
+
+def change(diff):
+    if diff > 0:
+        return f"🔺 +{fmt(diff)}"
+    if diff < 0:
+        return f"🔻 -{fmt(-diff)}"
+    return "▫️ o'zgarmagan"
+
+
+def rate_block(code, info):
+    return (
+        f"{flag(code)} <b>{code}</b> · {html.escape(info['name'])}\n"
+        f"└ {fmt(info['per_unit'])} so'm  {change(info['diff'])}"
+    )
+
+
+def date_key(s):  # "02.12.2026" -> (2026, 12, 2)
+    d, m, y = s.split(".")
+    return (int(y), int(m), int(d))
+
+
+def parse_amount(s):
+    s = re.sub(r"\s+", "", s)
+    if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?", s):  # 1,500 -> 1500
+        s = s.replace(",", "")
+    else:
+        s = s.replace(",", ".")                        # 1,5 -> 1.5
+    return float(s)
+
+
+def resolve(token, rates):
+    t = re.sub(r"[’ʻʼ‘`´']", "", token.lower())
+    code = ALIASES.get(t, t.upper())
+    return code if code in rates else None
+
+
+# ---------- Markaziy bankdan kurs olish ----------
+async def load():
+    """(kurslar, sana) qaytaradi. Ulanib bo'lmasa va xotira bo'sh bo'lsa None."""
+    if _cache["rates"] and time.time() - _cache["time"] < CACHE_SECONDS:
         return _cache["rates"], _cache["date"]
-    try:
-        async with aiohttp.ClientSession() as s:
-            async with s.get(CBU_URL, timeout=aiohttp.ClientTimeout(total=15)) as r:
-                data = await r.json(content_type=None)
-    except Exception:
-        if _cache["rates"]:
+    async with _lock:
+        if _cache["rates"] and time.time() - _cache["time"] < CACHE_SECONDS:
             return _cache["rates"], _cache["date"]
-        raise
-    rates = {"UZS": {"name": "O'zbekiston so'mi", "per_unit": 1.0, "diff": 0}}
-    for d in data:
-        rates[d["Ccy"]] = {
-            "name": d["CcyNm_UZ"],
-            "per_unit": float(d["Rate"]) / float(d["Nominal"]),
-            "diff": float(d["Diff"] or 0),
-        }
-    _cache.update(time=time.time(), rates=rates, date=data[0]["Date"])
-    return rates, data[0]["Date"]
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                async with s.get(CBU_URL) as r:
+                    r.raise_for_status()
+                    data = await r.json(content_type=None)
+            best = {}  # har valyutaning eng yangi sanadagi kursi
+            for d in data:
+                try:
+                    nominal = float(d["Nominal"]) or 1.0
+                    per_unit = float(d["Rate"]) / nominal
+                    if per_unit <= 0:
+                        continue
+                    info = {
+                        "name": d["CcyNm_UZ"],
+                        "per_unit": per_unit,
+                        "diff": float(d.get("Diff") or 0) / nominal,
+                    }
+                    key = date_key(d["Date"])
+                    code = d["Ccy"]
+                except (KeyError, ValueError, TypeError, ZeroDivisionError):
+                    continue
+                if code not in best or key > best[code][0]:
+                    best[code] = (key, info, d["Date"])
+            if not best:
+                raise ValueError("bo'sh javob")
+            rates = {"UZS": {"name": "O'zbekiston so'mi", "per_unit": 1.0, "diff": 0.0}}
+            for code, (_, info, _) in best.items():
+                rates[code] = info
+            latest = max(best.values(), key=lambda v: v[0])[2]
+            _cache.update(time=time.time(), rates=rates, date=latest)
+        except Exception:
+            logging.exception("Markaziy bank ma'lumotini olib bo'lmadi")
+            if not _cache["rates"]:
+                return None
+        return _cache["rates"], _cache["date"]
 
 
-def rate_line(code, info):
-    arrow = "🔺" if info["diff"] > 0 else "🔻" if info["diff"] < 0 else "▫️"
-    return f"{flag(code)} {code} {info['name']}: {fmt(info['per_unit'])} so'm {arrow}"
+# ---------- Xabarni ko'rsatish ----------
+async def show(target, text, kb=None):
+    """Tugma bosilsa xabarni almashtiradi, oddiy xabarga yangi javob yuboradi."""
+    if kb is None:
+        kb = MENU_KB
+    if isinstance(target, CallbackQuery):
+        msg = target.message
+        if not isinstance(msg, Message):
+            return
+        try:
+            await msg.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest as e:
+            if "not modified" not in str(e):
+                await msg.answer(text, reply_markup=kb)
+    else:
+        await target.answer(text, reply_markup=kb)
 
 
-async def send_popular(msg: Message):
-    rates, date = await get_rates()
-    lines = [rate_line(k, rates[k]) for k in POPULAR if k in rates]
-    await msg.answer(f"💱 Markaziy bank kursi ({date}):\n\n" + "\n".join(lines), reply_markup=MENU)
+async def view_popular(target):
+    data = await load()
+    if not data:
+        return await show(target, FAIL_TEXT)
+    rates, date = data
+    blocks = [rate_block(c, rates[c]) for c in POPULAR if c in rates]
+    text = (
+        f"💱 <b>Markaziy bank kursi</b>\n📅 {date}\n\n"
+        + "\n\n".join(blocks)
+        + "\n\n<i>Banklarda sotib olish/sotish kursi farq qilishi mumkin.</i>"
+    )
+    await show(target, text, MENU_KB)
 
 
+def page_kb(page, pages):
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️", f"all:{page - 1}"))
+    nav.append(btn(f"{page + 1}/{pages}", "noop"))
+    if page < pages - 1:
+        nav.append(btn("▶️", f"all:{page + 1}"))
+    return InlineKeyboardMarkup(inline_keyboard=[nav, [btn("🏠 Menyu", "menu")]])
+
+
+async def view_all(target, page):
+    data = await load()
+    if not data:
+        return await show(target, FAIL_TEXT)
+    rates, date = data
+    codes = [c for c in POPULAR if c in rates] + sorted(
+        c for c in rates if c not in POPULAR and c != "UZS"
+    )
+    pages = max(1, -(-len(codes) // PAGE_SIZE))
+    page = min(max(page, 0), pages - 1)
+    chunk = codes[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    text = (
+        f"📋 <b>Barcha valyutalar</b>\n📅 {date}\n\n"
+        + "\n\n".join(rate_block(c, rates[c]) for c in chunk)
+    )
+    await show(target, text, page_kb(page, pages))
+
+
+# ---------- Buyruqlar ----------
 @dp.message(Command("start"))
-async def start(m: Message):
-    await m.answer("Salom! 👋 Men valyuta kurslari botiman.\nTugmalardan birini tanlang:", reply_markup=MENU)
+async def cmd_start(m: Message):
+    name = html.escape(m.from_user.first_name) if m.from_user else "do'stim"
+    await m.answer(
+        f"Salom, <b>{name}</b>! 👋\n"
+        "Men O'zbekiston Markaziy banki rasmiy kurslari bo'yicha valyuta botiman.\n\n"
+        "Quyidagi tugmalardan birini tanlang 👇",
+        reply_markup=MENU_KB,
+    )
 
 
 @dp.message(Command("kurs"))
-async def kurs(m: Message):
-    await send_popular(m)
+async def cmd_kurs(m: Message):
+    await view_popular(m)
 
 
-@dp.callback_query(F.data == "popular")
-async def popular(c: CallbackQuery):
-    await send_popular(c.message)
-    await c.answer()
+@dp.message(Command("help"))
+async def cmd_help(m: Message):
+    await m.answer(HELP_TEXT + "\n\n" + CONVERT_TEXT, reply_markup=MENU_KB)
 
 
-@dp.callback_query(F.data == "all")
-async def all_rates(c: CallbackQuery):
-    rates, date = await get_rates()
-    chunk = f"📋 Barcha valyutalar ({date}):\n\n"
-    for k, v in rates.items():
-        if k == "UZS":
-            continue
-        line = rate_line(k, v) + "\n"
-        if len(chunk) + len(line) > 3500:
-            await c.message.answer(chunk)
-            chunk = ""
-        chunk += line
-    await c.message.answer(chunk, reply_markup=MENU)
-    await c.answer()
+# ---------- Tugmalar ----------
+@dp.callback_query()
+async def on_callback(c: CallbackQuery):
+    try:
+        await c.answer()  # darhol javob, aylanib turuvchi belgi qolmasin
+    except TelegramBadRequest:
+        pass
+    d = c.data or ""
+    if d == "menu":
+        await show(c, "🏠 <b>Bosh menyu</b>\nTugmalardan birini tanlang 👇", MENU_KB)
+    elif d == "popular":
+        await view_popular(c)
+    elif d.startswith("all:"):
+        try:
+            page = int(d.split(":")[1])
+        except ValueError:
+            page = 0
+        await view_all(c, page)
+    elif d == "convert":
+        await show(c, CONVERT_TEXT, HOME_KB)
+    elif d == "help":
+        await show(c, HELP_TEXT, HOME_KB)
 
 
-@dp.callback_query(F.data == "convert")
-async def convert_help(c: CallbackQuery):
-    await c.message.answer(HELP_CONVERT)
-    await c.answer()
+# ---------- Konvertor (oddiy matn) ----------
+async def not_understood(m: Message):
+    await m.answer("Tushunmadim 🤔\n\n" + CONVERT_TEXT, reply_markup=MENU_KB)
 
 
 @dp.message(F.text)
-async def convert(m: Message):
-    mt = PATTERN.match(m.text.strip())
+async def on_text(m: Message):
+    text = (m.text or "").strip()
+    mt = NUM_RE.match(text) if len(text) <= 100 else None
     if not mt:
-        await m.answer(HELP_CONVERT, reply_markup=MENU)
-        return
-    amount = float(mt.group(1).replace(" ", "").replace(",", "."))
-    src = mt.group(2).upper()
-    dst = mt.group(3).upper() if mt.group(3) else None
-    rates, date = await get_rates()
-    if src not in rates or (dst and dst not in rates):
-        await m.answer("Bunday valyuta kodi topilmadi. Kodlarni «📋 Barcha valyutalar» da ko'ring.", reply_markup=MENU)
-        return
-    targets = [dst] if dst else [c for c in POPULAR + ["UZS"] if c != src and c in rates]
+        return await not_understood(m)
+    try:
+        amount = parse_amount(mt.group(1))
+    except ValueError:
+        return await not_understood(m)
+    if not 0 < amount < 1e12:
+        return await m.answer(
+            "Summa noto'g'ri. 0 dan katta va juda katta bo'lmagan son yozing.",
+            reply_markup=MENU_KB,
+        )
+
+    words = [w.strip(".,?!:;") for w in re.split(r"[\s>→=\-]+", mt.group(2))]
+    tokens = [w for w in words if w and w.lower() not in STOP]
+    if len(tokens) > 2:
+        return await not_understood(m)
+
+    data = await load()
+    if not data:
+        return await m.answer(FAIL_TEXT, reply_markup=MENU_KB)
+    rates, date = data
+
+    codes = [resolve(t, rates) for t in tokens]
+    for t, code in zip(tokens, codes):
+        if code is None:
+            return await m.answer(
+                f"«{html.escape(t)}» valyutasi topilmadi 🤔\n"
+                "Kod (USD, EUR, RUB) yoki nom (dollar, yevro, rubl, so'm) yozing.\n"
+                "Barcha kodlar: «📋 Barcha valyutalar».",
+                reply_markup=MENU_KB,
+            )
+
+    assumed = not codes
+    src = codes[0] if codes else "UZS"
+    if len(codes) == 2:
+        targets = [codes[1]]
+    else:
+        targets = (["UZS"] if src != "UZS" else []) + [
+            c for c in POPULAR if c in rates and c != src
+        ]
+
     in_uzs = amount * rates[src]["per_unit"]
-    lines = [f"{flag(src)} {fmt(amount)} {src} ="]
+    lines = [f"{flag(src)} <b>{fmt_in(amount)} {src}</b> =", ""]
     for t in targets:
-        lines.append(f"{flag(t)} {fmt(in_uzs / rates[t]['per_unit'])} {t}")
-    lines.append(f"\nMarkaziy bank kursi, {date}")
-    await m.answer("\n".join(lines), reply_markup=MENU)
+        lines.append(f"{flag(t)} <b>{fmt(in_uzs / rates[t]['per_unit'])}</b> {t}")
+    lines += ["", f"📅 Markaziy bank kursi, {date}"]
+    if assumed:
+        lines.append("<i>Valyuta yozilmagani uchun so'm deb hisoblandi.</i>")
+    await m.answer("\n".join(lines), reply_markup=RESULT_KB)
+
+
+# ---------- Xatolar, server, ishga tushirish ----------
+@dp.error()
+async def on_error(event: ErrorEvent):
+    logging.exception("Kutilmagan xato: %s", event.exception)
+    return True
 
 
 async def health(request):
@@ -149,6 +366,16 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080))).start()
+
+    await bot.delete_webhook(drop_pending_updates=True)
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Bosh menyu"),
+            BotCommand(command="kurs", description="Asosiy kurslar"),
+            BotCommand(command="help", description="Yordam"),
+        ])
+    except Exception:
+        logging.exception("Buyruqlar menyusini o'rnatib bo'lmadi")
     await dp.start_polling(bot)
 
 
