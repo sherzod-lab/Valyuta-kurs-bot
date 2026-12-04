@@ -3,12 +3,11 @@ import html
 import logging
 import os
 import re
-import sqlite3
 import time
 
 import aiohttp
 from aiohttp import web
-from aiogram import BaseMiddleware, Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
@@ -47,81 +46,6 @@ dp = Dispatcher()
 
 _cache = {"time": 0.0, "rates": {}, "date": ""}
 _lock = asyncio.Lock()
-
-# ---------- Statistika (foydalanuvchilarni hisoblash) ----------
-DATABASE_URL = os.getenv("DATABASE_URL")   # Neon (Postgres) havolasi
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))  # sizning Telegram ID'ingiz
-_pool = None   # Postgres ulanishi
-_lite = None   # SQLite (zaxira, DATABASE_URL bo'lmasa)
-
-
-async def db_init():
-    global _pool, _lite
-    if DATABASE_URL:
-        import asyncpg
-        # Neon havolasidagi channel_binding asyncpg'ga to'g'ri kelmaydi, olib tashlaymiz
-        url = re.sub(r"([?&])channel_binding=[^&]*&?", r"\1", DATABASE_URL).rstrip("?&")
-        _pool = await asyncpg.create_pool(url, min_size=1, max_size=3)
-        await _pool.execute(
-            "CREATE TABLE IF NOT EXISTS users ("
-            "id BIGINT PRIMARY KEY, first_seen BIGINT, last_seen BIGINT, source TEXT)"
-        )
-    else:
-        logging.warning("DATABASE_URL yo'q: SQLite ishlatilmoqda (deploy'da o'chib ketadi)")
-        _lite = sqlite3.connect("users.db")
-        _lite.execute(
-            "CREATE TABLE IF NOT EXISTS users ("
-            "id INTEGER PRIMARY KEY, first_seen INTEGER, last_seen INTEGER, source TEXT)"
-        )
-        _lite.commit()
-
-
-async def touch_user(uid, source=None):
-    """Foydalanuvchini yozadi. Yangi bo'lsa True qaytaradi."""
-    now = int(time.time())
-    if _pool:
-        row = await _pool.fetchrow(
-            "INSERT INTO users (id, first_seen, last_seen, source) VALUES ($1,$2,$2,$3) "
-            "ON CONFLICT (id) DO UPDATE SET last_seen=EXCLUDED.last_seen "
-            "RETURNING (xmax = 0) AS new",
-            uid, now, source,
-        )
-        return bool(row["new"])
-    exists = _lite.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone()
-    if exists:
-        _lite.execute("UPDATE users SET last_seen=? WHERE id=?", (now, uid))
-    else:
-        _lite.execute("INSERT INTO users VALUES (?,?,?,?)", (uid, now, now, source))
-    _lite.commit()
-    return not exists
-
-
-async def q_one(sql_pg, sql_lite, *args):
-    if _pool:
-        return await _pool.fetchval(sql_pg, *args)
-    return _lite.execute(sql_lite, args).fetchone()[0]
-
-
-class TrackUsers(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        user = getattr(event, "from_user", None)
-        if user and (_pool or _lite):
-            try:
-                source = None
-                text = getattr(event, "text", None) or ""
-                if text.startswith("/start ") and len(text.split(maxsplit=1)) == 2:
-                    source = text.split(maxsplit=1)[1][:30]
-                if await touch_user(user.id, source) and ADMIN_ID:
-                    name = html.escape(user.first_name or "")
-                    extra = f" ({html.escape(source)})" if source else ""
-                    await bot.send_message(ADMIN_ID, f"🆕 Yangi foydalanuvchi: {name}{extra}")
-            except Exception:
-                logging.exception("Statistika xatosi")
-        return await handler(event, data)
-
-
-dp.message.outer_middleware(TrackUsers())
-dp.callback_query.outer_middleware(TrackUsers())
 
 # ---------- Matnlar va tugmalar ----------
 def btn(text, data):
@@ -341,31 +265,6 @@ async def cmd_help(m: Message):
     await m.answer(HELP_TEXT + "\n\n" + CONVERT_TEXT, reply_markup=MENU_KB)
 
 
-@dp.message(Command("stats"))
-async def cmd_stats(m: Message):
-    # Faqat admin uchun
-    if not ADMIN_ID or not m.from_user or m.from_user.id != ADMIN_ID:
-        return
-    if not (_pool or _lite):
-        return await m.answer("Statistika bazasi ulanmagan.")
-    now = int(time.time())
-    total = await q_one("SELECT COUNT(*) FROM users", "SELECT COUNT(*) FROM users")
-    a1 = await q_one("SELECT COUNT(*) FROM users WHERE last_seen>$1",
-                     "SELECT COUNT(*) FROM users WHERE last_seen>?", now - 86400)
-    a7 = await q_one("SELECT COUNT(*) FROM users WHERE last_seen>$1",
-                     "SELECT COUNT(*) FROM users WHERE last_seen>?", now - 7 * 86400)
-    n1 = await q_one("SELECT COUNT(*) FROM users WHERE first_seen>$1",
-                     "SELECT COUNT(*) FROM users WHERE first_seen>?", now - 86400)
-    n7 = await q_one("SELECT COUNT(*) FROM users WHERE first_seen>$1",
-                     "SELECT COUNT(*) FROM users WHERE first_seen>?", now - 7 * 86400)
-    await m.answer(
-        "📊 <b>Statistika</b>\n\n"
-        f"👥 Jami: <b>{total}</b>\n"
-        f"🆕 Yangi: 24 soatda <b>{n1}</b> · 7 kunda <b>{n7}</b>\n"
-        f"🟢 Faol: 24 soatda <b>{a1}</b> · 7 kunda <b>{a7}</b>"
-    )
-
-
 # ---------- Tugmalar ----------
 @dp.callback_query()
 async def on_callback(c: CallbackQuery):
@@ -467,11 +366,6 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080))).start()
-
-    try:
-        await db_init()
-    except Exception:
-        logging.exception("Statistika bazasiga ulanib bo'lmadi (bot baribir ishlaydi)")
 
     await bot.delete_webhook(drop_pending_updates=True)
     try:
